@@ -12,6 +12,7 @@ class VideoBlur:
         if kernel.ndim != 3 or min(kernel.shape) < 1 or not kernel.isfinite().all():
             raise ValueError("Expected a finite, nonempty T,H,W kernel")
         self.shape = tuple(shape)
+        self.kernel = kernel
         # A singleton temporal kernel requires only per-frame spatial FFTs.
         n = 2 if kernel.shape[0] == 1 else 3
         self.axes = tuple(range(-n, 0))
@@ -71,3 +72,92 @@ def reconstruct(prior, measurement, blur, *, steps, corrections, step_size, seed
         print(f"Step {i}/{steps}, measurement RMSE before last correction {losses[-1]:.6g}", flush=True)
     with torch.no_grad():
         return decode(z), history
+
+
+def refine_measurement(prediction, measurement, blur, weight, max_steps=40):
+    """Solve a pixel-space least-squares correction anchored to the Wan prediction.
+
+    A weak first-difference penalty suppresses unsupported texture. The adjoint
+    includes the same zero boundaries and crop as the forward convolution.
+    """
+    if weight == 0:
+        return prediction
+    if not math.isfinite(weight) or weight < 0:
+        raise ValueError("Consistency weight must be finite and nonnegative")
+
+    def adjoint(residual):
+        with torch.enable_grad():
+            probe = torch.zeros_like(prediction, requires_grad=True)
+            return torch.autograd.grad(blur(probe), probe, residual)[0]
+
+    def laplacian(video):
+        # Neumann boundaries on all three axes. A small identity term keeps
+        # low-frequency content tied to the Wan sample in unobserved regions.
+        result = torch.zeros_like(video)
+        for axis in (-1, -2, -3):
+            length = video.size(axis) - 1
+            diff = video.diff(dim=axis)
+            result.narrow(axis, 0, length).sub_(diff)
+            result.narrow(axis, 1, length).add_(diff)
+        return result
+
+    residual = adjoint(measurement - blur(prediction)) - weight * laplacian(prediction)
+    direction = residual
+    energy = residual.square().sum()
+    threshold = energy * 1e-10
+    delta = torch.zeros_like(prediction)
+    for _ in range(max_steps):
+        if energy <= threshold:
+            break
+        normal = adjoint(blur(direction)) + weight * (laplacian(direction) + 0.1 * direction)
+        alpha = energy / (direction * normal).sum()
+        delta = delta + alpha * direction
+        residual = residual - alpha * normal
+        next_energy = residual.square().sum()
+        direction = residual + (next_energy / energy) * direction
+        energy = next_energy
+    return (prediction + delta).clamp(0, 1)
+
+
+def correct_output(prediction, measurement, blur, weight, noise_std=None):
+    """Select the finite-grid direct solve for small, known-noiseless spatial PSFs."""
+    _, height, width = blur.shape
+    pixels = height * width
+    if weight == 0 or noise_std != 0 or blur.kernel.shape[0] != 1 or pixels > 8192:
+        return refine_measurement(prediction, measurement, blur, weight), (
+            "regularized_cg" if weight else "disabled")
+
+    # All channels and frames share the same matrix. Build in row blocks to
+    # avoid allocating full index grids; MPS needs CPU for float64 algebra.
+    device = measurement.device if measurement.is_cuda else torch.device("cpu")
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+        if torch.cuda.mem_get_info(device)[0] < 5 * pixels**2 * 8:
+            device = torch.device("cpu")
+    kernel = blur.kernel[0].to(device, torch.float64)
+    kh, kw = kernel.shape
+    indices = torch.arange(pixels, device=device)
+    rows, cols = indices // width, indices % width
+    matrix = kernel.new_empty(pixels, pixels)
+    for start in range(0, pixels, 128):
+        block = slice(start, start + 128)
+        ky = rows[block, None] - rows + kh // 2
+        kx = cols[block, None] - cols + kw // 2
+        valid = (ky >= 0) & (ky < kh) & (kx >= 0) & (kx < kw)
+        matrix[block] = kernel[ky.clamp(0, kh - 1), kx.clamp(0, kw - 1)] * valid
+
+    prior = prediction.to(device, torch.float64).reshape(-1, pixels).T.contiguous()
+    target = measurement.to(device, torch.float64).reshape(-1, pixels).T
+    # Penalize only the deviation from Wan, very weakly at the precision
+    # floor of a float32 synthetic measurement. Preserve PSF gain scaling.
+    ridge = weight * 1e-9 * kernel.abs().sum().square()
+    if ridge == 0:
+        return prediction, "zero_operator"
+    normal = matrix.T @ matrix
+    normal.diagonal().add_(ridge)
+    rhs = matrix.T @ (target - matrix @ prior)
+    del matrix
+    factor = torch.linalg.cholesky(normal)
+    delta = torch.cholesky_solve(rhs, factor)
+    result = (prior + delta).T.reshape_as(prediction).clamp(0, 1)
+    return result.to(prediction), "noiseless_spatial_ridge"

@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from solver import VideoBlur, reconstruct
+from solver import VideoBlur, reconstruct, correct_output
 from wan import DEFAULT_MODEL, WanPrior
 
 HERE = Path(__file__).resolve().parent
@@ -29,7 +29,11 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--prompt", default="")
     parser.add_argument("--guidance", type=float, default=2)
+    parser.add_argument("--consistency-weight", type=float, default=0.01,
+                        help="Final spatial/temporal smoothness weight (Wan anchor = 0.1 times weight, 0 disables refinement)")
     args = parser.parse_args()
+    if not math.isfinite(args.consistency_weight) or args.consistency_weight < 0:
+        parser.error("Consistency weight must be finite and nonnegative")
     if min(args.steps, args.corrections) < 1 or not math.isfinite(args.step_size) or args.step_size <= 0:
         parser.error("Steps, corrections, and step size must be positive and finite")
     if not math.isfinite(args.guidance):
@@ -38,6 +42,7 @@ def main():
     if device == "mps" and not torch.backends.mps.is_available():
         parser.error("A CUDA or Apple MPS GPU is required")
     print(f"Reconstructing on {device}", flush=True)
+    noise_std = None
     if args.input.suffix.lower() == ".mp4":
         if args.kernel is None:
             parser.error("Measured MP4 input requires --kernel")
@@ -48,6 +53,8 @@ def main():
             measurement = data["measurement"]
             reference = data["reference"] if "reference" in data else None
             fps = float(data["fps"])
+            if "noise_std" in data and args.kernel is None:
+                noise_std = float(data["noise_std"])
             if args.kernel is None:
                 kernel = data["psf"]
     if args.kernel is not None:
@@ -66,12 +73,15 @@ def main():
     prior = WanPrior(args.model, args.prompt, args.guidance)
     x, history = reconstruct(prior, y, blur, steps=args.steps, corrections=args.corrections,
                              step_size=args.step_size, seed=args.seed)
+    sampler_rmse = (blur(x) - y).square().mean().sqrt().item()
+    del prior
+    x, correction = correct_output(x, y, blur, args.consistency_weight, noise_std)
     result = x[0].permute(2, 3, 0, 1).contiguous().cpu().numpy()
     rmse = (blur(x) - y).square().mean().sqrt().item()
     if not math.isfinite(rmse):
         raise FloatingPointError("Nonfinite final residual")
     report = dict(vars(args), device=device, shape=list(result.shape), fps=fps,
-                  measurement_rmse=rmse, history=history)
+                  correction=correction, noise_std=noise_std, measurement_rmse=rmse, sampler_measurement_rmse=sampler_rmse, history=history)
     if reference is not None:
         for name, video in [("measurement", measurement), ("reconstruction", result)]:
             mse = np.mean(np.square(video - reference, dtype=np.float64))

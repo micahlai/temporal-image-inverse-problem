@@ -62,3 +62,20 @@ Open [Video Deconvolution](http://127.0.0.1:8766/). Upload a clean MP4 and a PSF
 The Mac synthesizes the measurement and sends the numerical experiment dataset, including the reference for PSNR, to `micah@100.71.247.112` using the user's existing SSH configuration. The Windows host runs the solver from `D:\micah\flow-matching`. The connection indicator verifies SSH, the model entry point and the detected GPU. The progress bar counts completed sampling steps once Wan starts iterating. Setup and transfer time depend on the remote machine.
 
 The preview shows the clean reference, synthetic measurement and reconstruction. The original measurement values are kept for reconstruction and PSNR, including values outside the preview's display range. Local files are saved under `flow-matching/results/demo/`. Remote jobs use separate folders under `D:\micah\flow-matching\results\demo`. A running job can be followed after refreshing the browser tab while the server stays running. The server handles one reconstruction at a time.
+
+### Final measurement correction
+
+After FlowDPS sampling, the solver takes up to 40 conjugate-gradient steps to minimize
+`||A x - y||² + λ (||∇x||² + 0.1 ||x - x_Wan||²)`, then clips RGB to [0,1].
+The differences span width, height and time with nonperiodic boundaries. This extra
+pixel-space step lets measured detail move outside the VAE decoder range.
+`--consistency-weight` defaults to 0.01. Use 0 for the original latent-only sampler.
+Metrics include the measurement RMSE immediately before and after correction.
+
+The demo stores its synthetic noise standard deviation in each new NPZ.
+For explicitly noise-free data with a shared spatial kernel and up to 8192
+pixels per frame, the correction solves the finite zero-boundary system in
+float64 across all frames and colors, with a ridge on deviation from Wan of
+λ × 1e-9 × (sum of absolute kernel weights)². This resolves weakly measured
+detail that the general smoothness correction suppresses. Larger grids, 3D
+kernels and unknown or positive noise levels use the iterative correction.

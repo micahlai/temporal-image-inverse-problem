@@ -133,7 +133,7 @@ def synthesize(folder, frame_count, side, noise):
         measurement += noise * np.random.default_rng(42).standard_normal(clean.shape, dtype=np.float32)
     if not np.isfinite(measurement).all():
         raise ValueError("The PSF produced a nonfinite measurement.")
-    np.savez(folder / "input.npz", measurement=measurement, reference=clean, psf=kernel, fps=fps)
+    np.savez(folder / "input.npz", measurement=measurement, reference=clean, psf=kernel, fps=fps, noise_std=noise)
     write_preview(folder / "clean.mp4", clean, fps)
     write_preview(folder / "measurement.mp4", measurement, fps)
 
