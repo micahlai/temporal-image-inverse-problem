@@ -40,3 +40,7 @@ dd{margin:1px 0 0;font-weight:650;font-size:25px;font-variant-numeric:tabular-nu
 [hidden]{display:none!important}
 @media(max-width:860px){main{grid-template-columns:1fr}}
 @media(max-width:540px){header{align-items:flex-start;flex-direction:column}.previews{grid-template-columns:1fr}dl{grid-template-columns:1fr 1fr}}
+
+.active-jobs{border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:18px}
+#active-list{color:var(--muted);font-size:14px}
+#active-list a{color:var(--dark);font-weight:650}

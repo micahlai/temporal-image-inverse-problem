@@ -57,11 +57,11 @@ flow-matching/.venv/bin/python -m pip install -r flow-matching/demo/requirements
 flow-matching/.venv/bin/python flow-matching/demo/app.py
 ```
 
-Open [Video Deconvolution](http://127.0.0.1:8766/). Upload a clean MP4 and a PSF NPY, or leave either field empty to use its repository sample. The demo uses the first requested frames and downsizes proportionally to the selected longest side. Supply the PSF for that processed grid. Kernel coefficients are used as supplied. Noise is optional and uses a fixed seed.
+Open [Video Deconvolution](http://127.0.0.1:8766/). Upload a clean MP4 and a PSF NPY, or leave either field empty to use its repository sample. The demo uses the first requested frames and downsizes proportionally to the selected longest side. Supply the PSF for that processed grid. Kernel coefficients are used as supplied. Noise variance is specified in squared unit-range intensities. After blur, independent zero-mean Gaussian samples with that variance are added using a fixed seed. A variance of zero disables noise. The Active jobs panel lists running jobs from all tabs on this demo server and links to each progress view.
 
 The Mac synthesizes the measurement and sends the numerical experiment dataset, including the reference for PSNR, to `micah@100.71.247.112` using the user's existing SSH configuration. The Windows host runs the solver from `D:\micah\flow-matching`. The connection indicator verifies SSH, the model entry point and the detected GPU. The progress bar counts completed sampling steps once Wan starts iterating. Setup and transfer time depend on the remote machine.
 
-The preview shows the clean reference, synthetic measurement and reconstruction. The original measurement values are kept for reconstruction and PSNR, including values outside the preview's display range. Local files are saved under `flow-matching/results/demo/`. Remote jobs use separate folders under `D:\micah\flow-matching\results\demo`. A running job can be followed after refreshing the browser tab while the server stays running. The server handles one reconstruction at a time.
+The preview shows the clean reference, synthetic measurement and reconstruction. The original measurement values are kept for reconstruction and PSNR, including values outside the preview's display range. Local files are saved under `flow-matching/results/demo/`. Remote jobs use separate folders under `D:\micah\flow-matching\results\demo`. Each job runs in a separate local worker that holds the SSH connection and saves its progress to disk. Restarting the web server restores links to active and previous jobs. The server handles one reconstruction at a time. Web jobs reuse a Windows worker that keeps the transformer, VAE and empty-prompt embedding on the GPU between runs, including across web server restarts. Select **Unload Wan** while the worker is idle to release the model. The next job loads it again. Direct CLI runs still release the model on exit.
 
 ### Final measurement correction
 
@@ -73,9 +73,9 @@ pixel-space step lets measured detail move outside the VAE decoder range.
 Metrics include the measurement RMSE immediately before and after correction.
 
 The demo stores its synthetic noise standard deviation in each new NPZ.
-For explicitly noise-free data with a shared spatial kernel and up to 8192
-pixels per frame, the correction solves the finite zero-boundary system in
+For explicitly noise-free data with a shared spatial kernel and sufficient GPU or host
+memory, the correction solves the finite zero-boundary system in
 float64 across all frames and colors, with a ridge on deviation from Wan of
 λ × 1e-9 × (sum of absolute kernel weights)². This resolves weakly measured
-detail that the general smoothness correction suppresses. Larger grids, 3D
+detail that the general smoothness correction suppresses. Grids exceeding the dense memory budget use up to 2000 matrix-free iterations on the same weak-ridge objective. 3D
 kernels and unknown or positive noise levels use the iterative correction.

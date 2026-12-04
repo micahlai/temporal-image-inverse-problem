@@ -2,6 +2,7 @@
 import argparse
 import json
 import math
+import time
 import sys
 from pathlib import Path
 
@@ -17,7 +18,7 @@ sys.path.append(str(HERE / "shared"))
 from video_io import read_video, write_video
 
 
-def main():
+def main(argv=None, get_prior=WanPrior):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", required=True, type=Path, help="Repository dataset.npz (H,W,C,T) or measured RGB MP4")
     parser.add_argument("--kernel", type=Path, help="Override PSF with a W,H,T .npy kernel")
@@ -31,7 +32,7 @@ def main():
     parser.add_argument("--guidance", type=float, default=2)
     parser.add_argument("--consistency-weight", type=float, default=0.01,
                         help="Final spatial/temporal smoothness weight (Wan anchor = 0.1 times weight, 0 disables refinement)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not math.isfinite(args.consistency_weight) or args.consistency_weight < 0:
         parser.error("Consistency weight must be finite and nonnegative")
     if min(args.steps, args.corrections) < 1 or not math.isfinite(args.step_size) or args.step_size <= 0:
@@ -70,17 +71,24 @@ def main():
     kernel = kernel[None] if kernel.ndim == 2 else kernel.transpose(2, 1, 0)
     y = torch.from_numpy(measurement.transpose(2, 3, 0, 1).copy()).unsqueeze(0).to(device, torch.float32)
     blur = VideoBlur(torch.tensor(kernel.copy(), device=device, dtype=torch.float32), y.shape[-3:])
-    prior = WanPrior(args.model, args.prompt, args.guidance)
+    started = time.perf_counter()
+    prior = get_prior(args.model, args.prompt, args.guidance)
+    if y.is_cuda:
+        torch.cuda.synchronize()
+    loaded = time.perf_counter()
     x, history = reconstruct(prior, y, blur, steps=args.steps, corrections=args.corrections,
                              step_size=args.step_size, seed=args.seed)
     sampler_rmse = (blur(x) - y).square().mean().sqrt().item()
+    sampled = time.perf_counter()
     del prior
     x, correction = correct_output(x, y, blur, args.consistency_weight, noise_std)
     result = x[0].permute(2, 3, 0, 1).contiguous().cpu().numpy()
     rmse = (blur(x) - y).square().mean().sqrt().item()
     if not math.isfinite(rmse):
         raise FloatingPointError("Nonfinite final residual")
-    report = dict(vars(args), device=device, shape=list(result.shape), fps=fps,
+    timings = dict(model_load=loaded - started, sampling=sampled - loaded,
+                   correction=time.perf_counter() - sampled)
+    report = dict(vars(args), timings_seconds=timings, device=device, shape=list(result.shape), fps=fps,
                   correction=correction, noise_std=noise_std, measurement_rmse=rmse, sampler_measurement_rmse=sampler_rmse, history=history)
     if reference is not None:
         for name, video in [("measurement", measurement), ("reconstruction", result)]:

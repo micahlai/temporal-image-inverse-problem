@@ -117,3 +117,48 @@ checkSSH();
 setInterval(checkSSH, 30000);
 const currentJob = new URLSearchParams(location.search).get('job') || sessionStorage.getItem('flowJob');
 if (currentJob) poll(currentJob);
+
+async function refreshActiveJobs() {
+  const list = get('active-list');
+  try {
+    const response = await fetch('/api/jobs/recent', {cache: 'no-store'});
+    if (!response.ok) throw new Error();
+    const jobs = await response.json();
+    const jobRow = job => {
+      const row = document.createElement('div');
+      const link = document.createElement('a');
+      link.href = '?job=' + job.id;
+      link.textContent = 'Job ' + job.id.slice(0, 8);
+      row.append(link, ' · ' + job.phase + (job.steps ? ' · ' + job.step + '/' + job.steps + ' steps' : ''));
+      return row;
+    };
+    const rows = jobs.filter(job => job.state === "running").map(jobRow);
+    const recent = jobs.filter(job => job.state !== "running").map(jobRow);
+    get("recent-list").replaceChildren(...(recent.length ? recent : ["No previous jobs"]));
+    list.replaceChildren(...(rows.length ? rows : ['No active jobs']));
+  } catch {
+    list.textContent = 'Job status unavailable';
+  } finally {
+    setTimeout(refreshActiveJobs, 2000);
+  }
+}
+refreshActiveJobs();
+
+async function refreshWan(unload = false) {
+  const button = get('unload');
+  button.disabled = true;
+  try {
+    const options = unload ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'} : {cache: 'no-store'};
+    const response = await fetch('/api/wan', options);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Worker unavailable');
+    const labels = {ready: 'Loaded · ready for another job', running: 'Loaded · reconstructing', loading: 'Loading Wan', starting: 'Starting job', unloaded: 'Unloaded · loads on next job'};
+    get('wan').textContent = labels[data.state] || data.state;
+    button.disabled = data.state !== 'ready';
+  } catch (error) {
+    get('wan').textContent = error.message;
+  }
+}
+get('unload').onclick = () => refreshWan(true);
+refreshWan();
+setInterval(refreshWan, 15000);

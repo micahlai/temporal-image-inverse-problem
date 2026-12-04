@@ -1,5 +1,7 @@
 """Loopback web UI for local measurement synthesis and remote Wan inference."""
 import argparse
+import fcntl
+import sys
 from itertools import islice
 import json
 import math
@@ -7,7 +9,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
-from threading import Lock, Thread
+from threading import Lock
 from uuid import uuid4
 
 from flask import Flask, abort, jsonify, request, send_from_directory
@@ -29,7 +31,6 @@ SAMPLE = HERE.parents[1] / "og-cpu-implementation/data/pure_conv/dataset.npz"
 FILES = {"clean.mp4", "measurement.mp4", "reconstructed.mp4", "reconstructed.npy", "metrics.json"}
 JOB = re.compile(r"[a-f0-9]{32}")
 STEP = re.compile(r"Step (\d+)/(\d+), measurement RMSE before last correction ([\d.eE+-]+)")
-jobs = {}
 lock = Lock()
 
 
@@ -45,8 +46,52 @@ def checked(program, *args):
 
 
 def update(job, **values):
-    with lock:
-        jobs[job].update(values)
+    path = RUNS / job / "status.json"
+    state = json.loads(path.read_text()) if path.exists() else {}
+    state.update(values)
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(state))
+    temp.replace(path)
+
+
+def saved_status(folder):
+    path = folder / "status.json"
+    if path.is_file():
+        state = json.loads(path.read_text())
+        if state["state"] != "running":
+            return state
+        with (folder / "worker.lock").open("a") as lease:
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return state
+    metrics_path = folder / "output/metrics.json"
+    if metrics_path.is_file():
+        metrics = json.loads(metrics_path.read_text())
+        return dict(state="done", phase="Complete", metrics=metrics,
+                    step=metrics["steps"], steps=metrics["steps"])
+    return dict(state="error", phase="Interrupted", step=0, steps=0,
+                error="The worker stopped before saving a result.")
+
+
+def saved_jobs():
+    folders = sorted((p for p in RUNS.glob("*") if JOB.fullmatch(p.name) and p.is_dir()),
+                     key=lambda p: p.stat().st_birthtime, reverse=True)
+    for folder in folders:
+        state = saved_status(folder)
+        yield dict(id=folder.name, **{k: state[k] for k in ("state", "phase", "step", "steps")})
+
+
+def launch_worker(job, settings):
+    folder = RUNS / job
+    with (folder / "worker.lock").open("a") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        update(job, state="running", phase="Preparing synthetic measurement", step=0,
+               steps=settings[2], rmse=None, settings=settings)
+        with (folder / "worker.log").open("a") as log:
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--worker", job],
+                             pass_fds=(lease.fileno(),), start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
 
 
 @app.get("/")
@@ -66,6 +111,19 @@ def ssh_status():
                        host=HOST, detail=(result.stdout.strip() or result.stderr.strip())[-350:])
     except (OSError, subprocess.TimeoutExpired) as error:
         return jsonify(connected=False, ready=False, host=HOST, detail=str(error))
+
+
+@app.route("/api/wan", methods=["GET", "POST"])
+def wan_status():
+    action = "unload" if request.method == "POST" else "status"
+    if action == "unload" and not request.is_json:
+        abort(415)
+    try:
+        output = checked("ssh", HOST, f"Set-Location {REMOTE}; & ./.venv/Scripts/python.exe resident.py {action}; exit $LASTEXITCODE")
+        result = json.loads(output)
+        return jsonify(result), 409 if "error" in result else 200
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+        return jsonify(error=str(error)), 409 if "reconstruction is active" in str(error) else 503
 
 
 def load_kernel(path):
@@ -93,7 +151,7 @@ def resize_frame(frame, side):
     return np.asarray(picture)
 
 
-def synthesize(folder, frame_count, side, noise):
+def synthesize(folder, frame_count, side, noise_variance):
     if (folder / "source.mp4").exists():
         with imageio.get_reader(folder / "source.mp4", format="FFMPEG") as reader:
             fps = float(reader.get_meta_data()["fps"])
@@ -129,11 +187,13 @@ def synthesize(folder, frame_count, side, noise):
     full = fftconvolve(clean, volume[:, :, None, :], axes=(0, 1, 3))
     h, w, t = (size // 2 for size in volume.shape)
     measurement = full[h:h + clean.shape[0], w:w + clean.shape[1], :, t:t + clean.shape[3]].copy()
-    if noise:
-        measurement += noise * np.random.default_rng(42).standard_normal(clean.shape, dtype=np.float32)
+    noise_std = math.sqrt(noise_variance)
+    if noise_std:
+        measurement += noise_std * np.random.default_rng(42).standard_normal(clean.shape, dtype=np.float32)
     if not np.isfinite(measurement).all():
         raise ValueError("The PSF produced a nonfinite measurement.")
-    np.savez(folder / "input.npz", measurement=measurement, reference=clean, psf=kernel, fps=fps, noise_std=noise)
+    np.savez(folder / "input.npz", measurement=measurement, reference=clean, psf=kernel, fps=fps,
+             noise_std=noise_std, noise_variance=noise_variance)
     write_preview(folder / "clean.mp4", clean, fps)
     write_preview(folder / "measurement.mp4", measurement, fps)
 
@@ -141,17 +201,18 @@ def synthesize(folder, frame_count, side, noise):
 def run_job(job, settings):
     folder = RUNS / job
     remote_job = f"results/demo/{job}"
-    frames, side, steps, corrections, rate, noise = settings
+    frames, side, steps, corrections, rate, noise_variance = settings
     try:
-        synthesize(folder, frames, side, noise)
+        if not (folder / "input.npz").is_file():
+            synthesize(folder, frames, side, noise_variance)
         update(job, phase="Uploading measurement")
         checked("ssh", HOST, f"Set-Location {REMOTE}; New-Item -ErrorAction Stop -ItemType Directory -Force {remote_job} | Out-Null")
         checked("scp", str(folder / "input.npz"), f"{HOST}:{REMOTE}/{remote_job}/input.npz")
-        update(job, phase="Loading Wan on the GPU")
-        invoke = (f"Set-Location {REMOTE}; & ./.venv/Scripts/python.exe -u main.py "
-                  f"--input {remote_job}/input.npz --model model --output {remote_job}/output "
-                  f"--steps {steps} --corrections {corrections} --step-size {rate}; exit $LASTEXITCODE")
-        with (folder / "ssh.log").open("w") as log, subprocess.Popen(
+        update(job, phase="Connecting to GPU worker")
+        invoke = (f"Set-Location {REMOTE}; & ./.venv/Scripts/python.exe -u resident.py run "
+                  f"--job {job} "
+                  f"--steps {steps} --corrections {corrections} --rate {rate}; exit $LASTEXITCODE")
+        with (folder / "ssh.log").open("a") as log, subprocess.Popen(
             ["ssh", *OPTIONS, HOST, invoke], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, errors="replace",
         ) as process:
@@ -160,6 +221,8 @@ def run_job(job, settings):
                 log.write(line)
                 log.flush()
                 tail = (tail + [line.strip()])[-12:]
+                if line.strip() in {"Waiting for GPU worker", "Loading Wan on the GPU", "Reusing resident Wan"}:
+                    update(job, phase=line.strip())
                 if match := STEP.search(line):
                     update(job, phase="Reconstructing", step=int(match[1]), rmse=float(match[3]))
             if process.wait():
@@ -175,6 +238,18 @@ def run_job(job, settings):
         update(job, state="error", phase="Reconstruction stopped", error=str(error))
 
 
+@app.get("/api/jobs")
+def active_jobs():
+    with lock:
+        return jsonify([job for job in saved_jobs() if job["state"] == "running"])
+
+
+@app.get("/api/jobs/recent")
+def recent_jobs():
+    with lock:
+        return jsonify(list(saved_jobs()))
+
+
 @app.post("/api/jobs")
 def create_job():
     if request.headers.get("X-Flow-Demo") != "1":
@@ -186,43 +261,41 @@ def create_job():
             if not lower <= value <= upper:
                 raise ValueError
         rate = float(request.form.get("rate", 30))
-        noise = float(request.form.get("noise", 0))
-        if not (0 < rate <= 300 and 0 <= noise <= 1):
+        if "noise_variance" in request.form:
+            variance = float(request.form["noise_variance"])
+        else:
+            # Older clients send the standard deviation in the noise field.
+            std = float(request.form.get("noise", 0))
+            if not 0 <= std <= 1:
+                raise ValueError
+            variance = std * std
+        if not (0 < rate <= 300 and 0 <= variance <= 1):
             raise ValueError
     except ValueError:
         return jsonify(error="Check the sampling and clip settings."), 400
     job = uuid4().hex
     with lock:
-        if any(item["state"] == "running" for item in jobs.values()):
+        if any(item["state"] == "running" for item in saved_jobs()):
             return jsonify(error="A GPU job is already running."), 409
-        jobs[job] = dict(state="running", phase="Preparing synthetic measurement", step=0,
-                         steps=values[2], rmse=None)
-    try:
         folder = RUNS / job
         folder.mkdir(parents=True)
-        for field, filename in [("clean", "source.mp4"), ("psf", "kernel.npy")]:
-            upload = request.files.get(field)
-            if upload and upload.filename:
-                upload.save(folder / filename)
-        Thread(target=run_job, args=(job, (*values, rate, noise)), daemon=True).start()
-    except Exception:
-        update(job, state="error", phase="Upload failed")
-        raise
+        try:
+            for field, filename in [("clean", "source.mp4"), ("psf", "kernel.npy")]:
+                upload = request.files.get(field)
+                if upload and upload.filename:
+                    upload.save(folder / filename)
+            launch_worker(job, [*values, rate, variance])
+        except Exception:
+            update(job, state="error", phase="Launch failed", step=0, steps=values[2],
+                   error="The server could not launch the worker.")
+            raise
     return jsonify(id=job), 202
 
 
 @app.get("/api/jobs/<job>")
 def job_status(job):
-    with lock:
-        state = jobs.get(job)
-        if state is not None:
-            return jsonify(state)
-    if JOB.fullmatch(job):
-        path = RUNS / job / "output" / "metrics.json"
-        if path.is_file():
-            metrics = json.loads(path.read_text())
-            return jsonify(state="done", phase="Complete", metrics=metrics,
-                           step=metrics["steps"], steps=metrics["steps"])
+    if JOB.fullmatch(job) and (RUNS / job).is_dir():
+        return jsonify(saved_status(RUNS / job))
     abort(404)
 
 
@@ -240,4 +313,10 @@ def artifact(job, filename):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8766)
-    app.run(host="127.0.0.1", port=parser.parse_args().port, threaded=True)
+    parser.add_argument("--worker", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.worker:
+        settings = json.loads((RUNS / args.worker / "status.json").read_text())["settings"]
+        run_job(args.worker, settings)
+    else:
+        app.run(host="127.0.0.1", port=args.port, threaded=True)

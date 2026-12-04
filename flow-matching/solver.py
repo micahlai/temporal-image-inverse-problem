@@ -2,6 +2,7 @@
 from contextlib import nullcontext
 import math
 
+import psutil
 import torch
 
 
@@ -119,21 +120,58 @@ def refine_measurement(prediction, measurement, blur, weight, max_steps=40):
     return (prediction + delta).clamp(0, 1)
 
 
+def iterative_noiseless_ridge(prediction, measurement, blur, weight):
+    """Solve the same weak-ridge normal equations without a dense matrix."""
+    device = prediction.device if prediction.is_cuda else torch.device("cpu")
+    prior = prediction.to(device, torch.float64)
+    op = VideoBlur(blur.kernel.to(device, torch.float64), blur.shape)
+    ridge = weight * 1e-9 * op.kernel.abs().sum().square()
+    if ridge == 0:
+        return prediction
+    # The gradient of the linear observation map gives the cropped adjoint.
+    with torch.enable_grad():
+        probe = torch.zeros_like(prior, requires_grad=True)
+        projected = op(probe)
+
+    def adjoint(value):
+        return torch.autograd.grad(projected, probe, value, retain_graph=True)[0]
+
+    residual = adjoint(measurement.to(prior) - op(prior))
+    direction = residual
+    energy = residual.square().sum()
+    tolerance = energy * 1e-16
+    estimate = prior.clone()
+    for _ in range(2000):
+        if energy <= tolerance:
+            break
+        normal = adjoint(op(direction)) + ridge * direction
+        alpha = energy / (normal * direction).sum()
+        estimate = estimate + alpha * direction
+        residual = residual - alpha * normal
+        next_energy = residual.square().sum()
+        direction = residual + (next_energy / energy) * direction
+        energy = next_energy
+    return estimate.clamp(0, 1).to(prediction)
+
+
 def correct_output(prediction, measurement, blur, weight, noise_std=None):
     """Select the finite-grid direct solve for small, known-noiseless spatial PSFs."""
     _, height, width = blur.shape
     pixels = height * width
-    if weight == 0 or noise_std != 0 or blur.kernel.shape[0] != 1 or pixels > 8192:
+    if weight == 0 or noise_std != 0 or blur.kernel.shape[0] != 1:
         return refine_measurement(prediction, measurement, blur, weight), (
             "regularized_cg" if weight else "disabled")
 
     # All channels and frames share the same matrix. Build in row blocks to
     # avoid allocating full index grids; MPS needs CPU for float64 algebra.
     device = measurement.device if measurement.is_cuda else torch.device("cpu")
+    required_bytes = 5 * pixels**2 * 8 + 8 * prediction.numel() * 8
     if device.type == "cuda":
         torch.cuda.empty_cache()
-        if torch.cuda.mem_get_info(device)[0] < 5 * pixels**2 * 8:
+        if torch.cuda.mem_get_info(device)[0] < required_bytes:
             device = torch.device("cpu")
+    if device.type == "cpu" and required_bytes > 0.8 * psutil.virtual_memory().available:
+        return iterative_noiseless_ridge(prediction, measurement, blur, weight), "noiseless_spatial_ridge_cg"
     kernel = blur.kernel[0].to(device, torch.float64)
     kh, kw = kernel.shape
     indices = torch.arange(pixels, device=device)

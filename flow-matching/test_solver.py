@@ -1,12 +1,27 @@
 """Run with python -m unittest test_solver."""
 import unittest
+from unittest.mock import patch
 
 import torch
 
-from solver import VideoBlur, reconstruct
+from solver import VideoBlur, reconstruct, correct_output
 
 
 class BlurTest(unittest.TestCase):
+    def test_low_memory_noiseless_solver_matches_dense(self):
+        torch.manual_seed(32)
+        reference = torch.rand(1, 3, 4, 7, 8)
+        prior = torch.zeros_like(reference)
+        blur = VideoBlur(torch.tensor([[[0.65, 0.35]]]), reference.shape[-3:])
+        measurement = blur(reference)
+        with patch("solver.psutil.virtual_memory") as memory:
+            memory.return_value.available = 2**30
+            direct, _ = correct_output(prior, measurement, blur, 0.01, 0)
+            memory.return_value.available = 1
+            iterative, method = correct_output(prior, measurement, blur, 0.01, 0)
+        self.assertEqual(method, "noiseless_spatial_ridge_cg")
+        torch.testing.assert_close(iterative, direct, atol=1e-6, rtol=1e-5)
+
     def test_zero_boundary_forward_and_gradient(self):
         device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
         torch.manual_seed(47)
