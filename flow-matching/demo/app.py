@@ -1,5 +1,6 @@
 """Loopback web UI for local measurement synthesis and remote Wan inference."""
 import argparse
+from io import BytesIO
 import fcntl
 import sys
 from itertools import islice
@@ -12,11 +13,16 @@ import subprocess
 from threading import Lock
 from uuid import uuid4
 
-from flask import Flask, abort, jsonify, request, send_from_directory
+from flask import Flask, abort, jsonify, request, send_file, send_from_directory
 import imageio.v2 as imageio
 import numpy as np
 from PIL import Image
 from scipy.signal import fftconvolve
+
+if __package__:
+    from .masks import make_mask
+else:
+    from masks import make_mask
 
 HERE = Path(__file__).resolve().parent
 app = Flask(__name__, static_folder=str(HERE / "static"))
@@ -28,7 +34,7 @@ OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o",
            "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
 RUNS = HERE.parent / "results" / "demo"
 SAMPLE = HERE.parents[1] / "og-cpu-implementation/data/pure_conv/dataset.npz"
-FILES = {"clean.mp4", "measurement.mp4", "reconstructed.mp4", "reconstructed.npy", "metrics.json"}
+FILES = {"input.npz", "clean.mp4", "measurement.mp4", "reconstructed.mp4", "reconstructed.npy", "metrics.json"}
 JOB = re.compile(r"[a-f0-9]{32}")
 STEP = re.compile(r"Step (\d+)/(\d+), measurement RMSE before last correction ([\d.eE+-]+)")
 lock = Lock()
@@ -99,6 +105,16 @@ def index():
     return app.send_static_file("index.html")
 
 
+@app.get("/api/sample-frame")
+def sample_frame():
+    with np.load(SAMPLE, allow_pickle=False) as data:
+        rgb = np.rint(data["reference"][..., 0].clip(0, 1) * 255).astype(np.uint8)
+    buffer = BytesIO()
+    Image.fromarray(rgb).save(buffer, format="PNG")
+    buffer.seek(0)
+    return send_file(buffer, mimetype="image/png")
+
+
 @app.get("/api/ssh")
 def ssh_status():
     probe = (f"Set-Location {REMOTE}; "
@@ -151,7 +167,8 @@ def resize_frame(frame, side):
     return np.asarray(picture)
 
 
-def synthesize(folder, frame_count, side, noise_variance):
+def synthesize(folder, frame_count, side, noise_variance, options=None):
+    options = options or {}
     if (folder / "source.mp4").exists():
         with imageio.get_reader(folder / "source.mp4", format="FFMPEG") as reader:
             fps = float(reader.get_meta_data()["fps"])
@@ -167,7 +184,9 @@ def synthesize(folder, frame_count, side, noise_variance):
                       for frame in np.moveaxis(clean, -1, 0)]
             clean = np.stack(frames, axis=-1) / 255
         clean = clean.astype(np.float32)
-    if (folder / "kernel.npy").exists():
+    if options.get("identity"):
+        kernel = np.ones((1, 1), dtype=np.float32)
+    elif (folder / "kernel.npy").exists():
         kernel = load_kernel(folder / "kernel.npy")
     else:
         with np.load(SAMPLE, allow_pickle=False) as sample:
@@ -192,7 +211,13 @@ def synthesize(folder, frame_count, side, noise_variance):
         measurement += noise_std * np.random.default_rng(42).standard_normal(clean.shape, dtype=np.float32)
     if not np.isfinite(measurement).all():
         raise ValueError("The PSF produced a nonfinite measurement.")
-    np.savez(folder / "input.npz", measurement=measurement, reference=clean, psf=kernel, fps=fps,
+    operator = {}
+    if options.get("kind", "none") != "none":
+        keep = make_mask(clean.shape, options["kind"], options["percent"], options["changing"],
+                         options["box"], options["seed"])
+        measurement *= keep[:, :, None, :]
+        operator = dict(keep_mask=keep, mask_options=json.dumps(options))
+    np.savez(folder / "input.npz", **operator, measurement=measurement, reference=clean, psf=kernel, fps=fps,
              noise_std=noise_std, noise_variance=noise_variance)
     write_preview(folder / "clean.mp4", clean, fps)
     write_preview(folder / "measurement.mp4", measurement, fps)
@@ -201,10 +226,10 @@ def synthesize(folder, frame_count, side, noise_variance):
 def run_job(job, settings):
     folder = RUNS / job
     remote_job = f"results/demo/{job}"
-    frames, side, steps, corrections, rate, noise_variance = settings
+    frames, side, steps, corrections, rate, noise_variance, *options = settings
     try:
         if not (folder / "input.npz").is_file():
-            synthesize(folder, frames, side, noise_variance)
+            synthesize(folder, frames, side, noise_variance, *options)
         update(job, phase="Uploading measurement")
         checked("ssh", HOST, f"Set-Location {REMOTE}; New-Item -ErrorAction Stop -ItemType Directory -Force {remote_job} | Out-Null")
         checked("scp", str(folder / "input.npz"), f"{HOST}:{REMOTE}/{remote_job}/input.npz")
@@ -273,6 +298,20 @@ def create_job():
             raise ValueError
     except ValueError:
         return jsonify(error="Check the sampling and clip settings."), 400
+    try:
+        kind = request.form.get("mask", "none")
+        percent = float(request.form.get("percent", 90))
+        box = json.loads(request.form.get("box") or "null") if kind == "box" else None
+        if kind not in {"none", "noise", "perlin", "box"} or not 0 < percent < 100:
+            raise ValueError
+        if box is not None:
+            x0, y0, x1, y1 = box
+            if not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
+                raise ValueError
+        options = dict(kind=kind, percent=percent, changing=request.form.get("changing") == "on",
+                       box=box, seed=int.from_bytes(os.urandom(4), "big"), identity=request.form.get("identity") == "on")
+    except (TypeError, ValueError):
+        return jsonify(error="Check mask type, missing percentage and box coordinates."), 400
     job = uuid4().hex
     with lock:
         if any(item["state"] == "running" for item in saved_jobs()):
@@ -284,7 +323,7 @@ def create_job():
                 upload = request.files.get(field)
                 if upload and upload.filename:
                     upload.save(folder / filename)
-            launch_worker(job, [*values, rate, variance])
+            launch_worker(job, [*values, rate, variance, options])
         except Exception:
             update(job, state="error", phase="Launch failed", step=0, steps=values[2],
                    error="The server could not launch the worker.")
@@ -304,7 +343,7 @@ def artifact(job, filename):
     if not JOB.fullmatch(job) or filename not in FILES:
         abort(404)
     folder = RUNS / job
-    if (filename not in {"clean.mp4", "measurement.mp4"}
+    if (filename not in {"clean.mp4", "measurement.mp4", "input.npz"}
             and (request.args.get("download") == "1" or not (folder / filename).is_file())):
         folder /= "output"
     return send_from_directory(folder, filename)

@@ -9,7 +9,8 @@ import torch
 class VideoBlur:
     """FFT linear convolution with a shared T,H,W kernel centered at size//2."""
 
-    def __init__(self, kernel, shape):
+    def __init__(self, kernel, shape, keep=None):
+        self.keep = keep
         if kernel.ndim != 3 or min(kernel.shape) < 1 or not kernel.isfinite().all():
             raise ValueError("Expected a finite, nonempty T,H,W kernel")
         self.shape = tuple(shape)
@@ -27,7 +28,13 @@ class VideoBlur:
             raise ValueError("Video dimensions differ from the operator grid")
         spectrum = torch.fft.rfftn(video.contiguous(), s=self.fft_shape, dim=self.axes)
         full = torch.fft.irfftn(spectrum * self.spectrum, s=self.fft_shape, dim=self.axes)
-        return full[(..., *self.crop)]
+        cropped = full[(..., *self.crop)]
+        return cropped if self.keep is None else cropped * self.keep
+
+    def observed_count(self, video):
+        if self.keep is None:
+            return video.numel()
+        return self.keep.expand_as(video).sum().item()
 
 
 def reconstruct(prior, measurement, blur, *, steps, corrections, step_size, seed):
@@ -46,6 +53,7 @@ def reconstruct(prior, measurement, blur, *, steps, corrections, step_size, seed
     grid = torch.linspace(1, 0, steps + 1, dtype=torch.float64)
     shift = prior.shift
     sigmas = (shift * grid / (1 + (shift - 1) * grid)).tolist()
+    observed_count = blur.observed_count(measurement)
     history = []
     for i, (sigma, following) in enumerate(zip(sigmas, sigmas[1:]), 1):
         with torch.no_grad():
@@ -62,7 +70,7 @@ def reconstruct(prior, measurement, blur, *, steps, corrections, step_size, seed
             # Same minimizers as squared least squares, with norm-scaled steps.
             loss = torch.linalg.vector_norm(residual)
             grad, = torch.autograd.grad(loss, corrected)
-            losses.append(loss.item() / math.sqrt(measurement.numel()))
+            losses.append(loss.item() / math.sqrt(observed_count))
             corrected = corrected.detach() - step_size * grad
         if not all(map(math.isfinite, losses)) or not corrected.isfinite().all():
             raise FloatingPointError(f"Nonfinite data correction at step {i}")
@@ -120,11 +128,12 @@ def refine_measurement(prediction, measurement, blur, weight, max_steps=40):
     return (prediction + delta).clamp(0, 1)
 
 
-def iterative_noiseless_ridge(prediction, measurement, blur, weight):
+def iterative_noiseless_ridge(prediction, measurement, blur, weight, max_steps=2000):
     """Solve the same weak-ridge normal equations without a dense matrix."""
     device = prediction.device if prediction.is_cuda else torch.device("cpu")
     prior = prediction.to(device, torch.float64)
-    op = VideoBlur(blur.kernel.to(device, torch.float64), blur.shape)
+    keep = None if blur.keep is None else blur.keep.to(device)
+    op = VideoBlur(blur.kernel.to(device, torch.float64), blur.shape, keep)
     ridge = weight * 1e-9 * op.kernel.abs().sum().square()
     if ridge == 0:
         return prediction
@@ -141,7 +150,7 @@ def iterative_noiseless_ridge(prediction, measurement, blur, weight):
     energy = residual.square().sum()
     tolerance = energy * 1e-16
     estimate = prior.clone()
-    for _ in range(2000):
+    for _ in range(max_steps):
         if energy <= tolerance:
             break
         normal = adjoint(op(direction)) + ridge * direction
@@ -155,9 +164,15 @@ def iterative_noiseless_ridge(prediction, measurement, blur, weight):
 
 
 def correct_output(prediction, measurement, blur, weight, noise_std=None):
-    """Select the finite-grid direct solve for small, known-noiseless spatial PSFs."""
+    """Fit noiseless observations tightly and regularize uncertain measurements."""
     _, height, width = blur.shape
     pixels = height * width
+    if blur.keep is not None and weight > 0 and noise_std == 0:
+        # The masked system has unconstrained directions. Start from the Wan-guided
+        # interpolation so holes retain that estimate while CG fits observed data.
+        initial = refine_measurement(prediction, measurement, blur, weight)
+        result = iterative_noiseless_ridge(initial, measurement, blur, weight, max_steps=500)
+        return result, "noiseless_masked_ridge_cg"
     if weight == 0 or noise_std != 0 or blur.kernel.shape[0] != 1:
         return refine_measurement(prediction, measurement, blur, weight), (
             "regularized_cg" if weight else "disabled")

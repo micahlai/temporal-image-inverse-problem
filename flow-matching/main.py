@@ -43,6 +43,8 @@ def main(argv=None, get_prior=WanPrior):
     if device == "mps" and not torch.backends.mps.is_available():
         parser.error("A CUDA or Apple MPS GPU is required")
     print(f"Reconstructing on {device}", flush=True)
+    keep = None
+    mask_options = None
     noise_std = None
     if args.input.suffix.lower() == ".mp4":
         if args.kernel is None:
@@ -52,6 +54,9 @@ def main(argv=None, get_prior=WanPrior):
     else:
         with np.load(args.input, allow_pickle=False) as data:
             measurement = data["measurement"]
+            if "keep_mask" in data:
+                keep = data["keep_mask"]
+                mask_options = json.loads(str(data["mask_options"])) if "mask_options" in data else {}
             reference = data["reference"] if "reference" in data else None
             fps = float(data["fps"])
             if "noise_std" in data and args.kernel is None:
@@ -70,7 +75,13 @@ def main(argv=None, get_prior=WanPrior):
         parser.error("Expected an H,W spatial PSF or a W,H,T volume")
     kernel = kernel[None] if kernel.ndim == 2 else kernel.transpose(2, 1, 0)
     y = torch.from_numpy(measurement.transpose(2, 3, 0, 1).copy()).unsqueeze(0).to(device, torch.float32)
-    blur = VideoBlur(torch.tensor(kernel.copy(), device=device, dtype=torch.float32), y.shape[-3:])
+    if keep is not None:
+        h, w, _, t = measurement.shape
+        if keep.dtype != np.bool_ or keep.shape not in ((h,w,1), (h,w,t)) or not keep.any():
+            parser.error("Expected a nonempty boolean H,W,1 or H,W,T observation mask")
+        keep = torch.from_numpy(keep.transpose(2,0,1).copy()).to(device)
+        y = y * keep
+    blur = VideoBlur(torch.tensor(kernel.copy(), device=device, dtype=torch.float32), y.shape[-3:], keep)
     started = time.perf_counter()
     prior = get_prior(args.model, args.prompt, args.guidance)
     if y.is_cuda:
@@ -78,18 +89,22 @@ def main(argv=None, get_prior=WanPrior):
     loaded = time.perf_counter()
     x, history = reconstruct(prior, y, blur, steps=args.steps, corrections=args.corrections,
                              step_size=args.step_size, seed=args.seed)
-    sampler_rmse = (blur(x) - y).square().mean().sqrt().item()
+    observed = blur.observed_count(y)
+    sampler_rmse = ((blur(x) - y).square().sum() / observed).sqrt().item()
     sampled = time.perf_counter()
     del prior
     x, correction = correct_output(x, y, blur, args.consistency_weight, noise_std)
     result = x[0].permute(2, 3, 0, 1).contiguous().cpu().numpy()
-    rmse = (blur(x) - y).square().mean().sqrt().item()
+    rmse = ((blur(x) - y).square().sum() / observed).sqrt().item()
     if not math.isfinite(rmse):
         raise FloatingPointError("Nonfinite final residual")
     timings = dict(model_load=loaded - started, sampling=sampled - loaded,
                    correction=time.perf_counter() - sampled)
     report = dict(vars(args), timings_seconds=timings, device=device, shape=list(result.shape), fps=fps,
                   correction=correction, noise_std=noise_std, measurement_rmse=rmse, sampler_measurement_rmse=sampler_rmse, history=history)
+    if keep is not None:
+        report.update(mask=mask_options, missing_percent=100 * (1 - observed / y.numel()),
+                      forward_operator="mask_after_convolution")
     if reference is not None:
         for name, video in [("measurement", measurement), ("reconstruction", result)]:
             mse = np.mean(np.square(video - reference, dtype=np.float64))

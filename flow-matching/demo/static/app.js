@@ -72,6 +72,10 @@ async function poll(job) {
     for (const [id, name] of [['video-link', 'reconstructed.mp4'], ['array-link', 'reconstructed.npy'], ['metrics-link', 'metrics.json']]) {
       get(id).href = '/runs/' + job + '/' + name + '?download=1';
     }
+    get('operator-link').href = '/runs/' + job + '/input.npz';
+    const metrics = state.metrics;
+    get('mask-summary').hidden = !metrics.mask;
+    if (metrics.mask) get('mask-summary').textContent = metrics.mask.kind + ' mask · ' + metrics.missing_percent.toFixed(2) + '% missing';
     get('downloads').hidden = false;
   } catch {
     get('phase').textContent = 'Reconnecting to local server';
@@ -101,6 +105,7 @@ get('experiment').addEventListener('submit', async event => {
     }
     for (const id of ['input-psnr', 'output-psnr', 'rmse']) get(id).textContent = '—';
     get('downloads').hidden = true;
+    get('mask-summary').hidden = true;
     get('counter').textContent = '';
     sessionStorage.setItem('flowJob', data.id);
     history.replaceState(null, '', '?job=' + data.id);
@@ -162,3 +167,73 @@ async function refreshWan(unload = false) {
 get('unload').onclick = () => refreshWan(true);
 refreshWan();
 setInterval(refreshWan, 15000);
+
+const maskType = get('mask');
+const form = get('experiment');
+const frame = get('box-frame');
+let dragStart = null;
+let clipURL = '';
+function drawBox(coords) {
+  const [x0, y0, x1, y1] = coords;
+  Object.assign(get('box-outline').style, {
+    left: x0*100+'%', top: y0*100+'%', width: (x1-x0)*100+'%', height: (y1-y0)*100+'%'
+  });
+}
+function centerBox() {
+  const half = Math.sqrt(Number(get('percent').value)/100)/2;
+  get('box-coords').value = '';
+  drawBox([.5-half, .5-half, .5+half, .5+half]);
+}
+function updateMaskControls() {
+  const active = maskType.value !== 'none';
+  const box = maskType.value === 'box';
+  get('mask-settings').hidden = !active;
+  get('percent').disabled = !active;
+  get('changing-label').hidden = box;
+  form.elements.changing.disabled = !active || box;
+  get('box-editor').hidden = !box;
+  if (box && !get('sample-frame').src) get('sample-frame').src = '/api/sample-frame';
+}
+form.elements.clean.onchange = () => {
+  const file = form.elements.clean.files[0];
+  const video = get('custom-frame');
+  if (clipURL) URL.revokeObjectURL(clipURL);
+  clipURL = file ? URL.createObjectURL(file) : '';
+  video.hidden = !file;
+  get('sample-frame').hidden = !!file;
+  if (file) video.src = clipURL;
+  else video.removeAttribute('src');
+  video.load();
+  centerBox();
+};
+function pointerCoords(event) {
+  const rect = frame.getBoundingClientRect();
+  return [(event.clientX-rect.left)/rect.width, (event.clientY-rect.top)/rect.height]
+    .map(v => Math.max(0, Math.min(1, v)));
+}
+function draggedBox(event) {
+  const [x,y] = pointerCoords(event), [a,b] = dragStart;
+  return [Math.min(x,a), Math.min(y,b), Math.max(x,a), Math.max(y,b)];
+}
+frame.onpointerdown = event => {
+  if (event.button !== 0) return;
+  frame.setPointerCapture(event.pointerId);
+  dragStart = pointerCoords(event);
+};
+frame.onpointermove = event => { if (dragStart) drawBox(draggedBox(event)); };
+frame.onpointercancel = () => { dragStart = null; centerBox(); };
+frame.onpointerup = event => {
+  if (!dragStart) return;
+  const coords = draggedBox(event);
+  dragStart = null;
+  const area = 100*(coords[2]-coords[0])*(coords[3]-coords[1]);
+  if (area < .001 || area > 99.999) return centerBox();
+  get('percent').value = area.toFixed(3);
+  get('box-coords').value = JSON.stringify(coords);
+  drawBox(coords);
+};
+get('identity').onchange = () => { form.elements.psf.disabled = get('identity').checked; };
+maskType.onchange = updateMaskControls;
+get('percent').oninput = centerBox;
+centerBox();
+updateMaskControls();
