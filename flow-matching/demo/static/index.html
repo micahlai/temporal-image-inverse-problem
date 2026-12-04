@@ -1,0 +1,15 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Video Deconvolution</title><link rel="stylesheet" href="/static/style.css"><script defer src="/static/app.js"></script></head>
+<body><header><div><h1>Video Deconvolution</h1><p>Simulate a blurred capture and reconstruct it with Wan FlowDPS.</p></div><div class="connection"><div><strong id="connection" role="status">Checking SSH</strong><small id="host">Windows GPU</small></div><button id="check" type="button">Check</button></div></header>
+<main><section><h2>Experiment setup</h2><form id="experiment">
+<label>Clean video<input type="file" name="clean" accept=".mp4,video/mp4"><small>Uses the repository clip if empty.</small></label>
+<label>Point spread function<input type="file" name="psf" accept=".npy"><small>NumPy .npy in W × H × T order for video blur or H × W for spatial blur. Uses the repository PSF if empty.</small></label>
+<div class="fields"><label>Frames<input name="frames" type="number" value="9" min="1" max="89" required></label><label>Longest side (px)<input name="side" type="number" value="160" min="16" max="256" required></label><label>Sampling steps<input name="steps" type="number" value="8" min="1" max="100" required></label><label>Corrections / step<input name="corrections" type="number" value="2" min="1" max="8" required></label></div>
+<details><summary>Advanced settings</summary><div class="fields"><label>Correction step size<input name="rate" type="number" value="30" min=".00001" max="300" step="any" required></label><label>Noise standard deviation<input name="noise" type="number" value="0" min="0" max="1" step="any" required></label></div></details>
+<button id="run" type="submit">Run reconstruction</button><p id="error" role="alert" hidden></p></form></section>
+<section><h2>Reconstruction</h2><div class="progress-row"><p id="phase" role="status">Ready to run</p><span id="counter"></span></div><progress id="progress" aria-label="Reconstruction progress" max="100" value="0"></progress>
+<div class="previews">
+<article><h3>Clean reference</h3><div class="screen"><span>Awaiting source</span><video id="clean" controls playsinline hidden></video></div></article>
+<article><h3>Synthetic measurement</h3><div class="screen"><span>Awaiting simulation</span><video id="measurement" controls playsinline hidden></video></div></article>
+<article><h3>Reconstructed</h3><div class="screen"><span>Awaiting reconstruction</span><video id="reconstructed" controls playsinline hidden></video></div></article>
+</div><section class="quality"><h2>Reconstruction quality</h2><dl><div><dt>Measurement PSNR</dt><dd id="input-psnr">—</dd></div><div><dt>Reconstruction PSNR</dt><dd id="output-psnr">—</dd></div><div><dt>Measurement RMSE</dt><dd id="rmse">—</dd></div></dl><div id="downloads" hidden><a id="video-link" download>Download MP4</a><a id="array-link" download>Download NPY</a><a id="metrics-link" download>Download metrics</a></div></section></section>
+</main></body></html>
