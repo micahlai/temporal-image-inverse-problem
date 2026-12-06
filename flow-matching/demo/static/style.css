@@ -49,3 +49,5 @@ select{display:block;width:100%;font:inherit;color:inherit;background:#f8faf8;bo
 #box-frame{position:relative;touch-action:none;cursor:crosshair;user-select:none;margin:6px 0 14px}
 #box-frame img,#box-frame video{display:block;width:100%;height:auto;pointer-events:none}
 #box-outline{position:absolute;pointer-events:none;background:rgba(16,35,27,.5);outline:2px solid white;outline-offset:-2px}
+.editor-link{font-size:13px;margin:0 0 14px}
+.editor-link a{color:var(--dark)}

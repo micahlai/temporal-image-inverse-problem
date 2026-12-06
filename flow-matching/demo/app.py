@@ -20,9 +20,11 @@ from PIL import Image
 from scipy.signal import fftconvolve
 
 if __package__:
-    from .masks import make_mask
+    from .masks import make_mask, drop_frames
+    from .psf import generate_psf
 else:
-    from masks import make_mask
+    from masks import make_mask, drop_frames
+    from psf import generate_psf
 
 HERE = Path(__file__).resolve().parent
 app = Flask(__name__, static_folder=str(HERE / "static"))
@@ -142,11 +144,35 @@ def wan_status():
         return jsonify(error=str(error)), 409 if "reconstruction is active" in str(error) else 503
 
 
+@app.get("/psf")
+def psf_editor():
+    return app.send_static_file("psf.html")
+
+
+@app.get("/api/psf.npz")
+def export_psf():
+    try:
+        shape = request.args["shape"]
+        sizes = [int(request.args[key]) for key in ("width", "height", "time")]
+        center = int(request.args.get("center", 0))
+        kernel = generate_psf(shape, *sizes, center=center)
+    except (KeyError, ValueError) as error:
+        return jsonify(error=str(error)), 400
+    buffer = BytesIO()
+    np.savez_compressed(buffer, psf=kernel, axes="WHT", preset=shape, center_frame=center,
+                        time_width=sizes[2], lags=np.arange(kernel.shape[2]) - kernel.shape[2] // 2)
+    buffer.seek(0)
+    filename = f"{shape}-{'x'.join(map(str, sizes))}-center{center:+d}.npz"
+    return send_file(buffer, mimetype="application/octet-stream", as_attachment=True, download_name=filename)
+
+
 def load_kernel(path):
     kernel = np.load(path, allow_pickle=False)
-    if not isinstance(kernel, np.ndarray):
-        kernel.close()
-        raise ValueError("Upload the PSF as a NumPy .npy array.")
+    if isinstance(kernel, np.lib.npyio.NpzFile):
+        with kernel as archive:
+            if "psf" not in archive:
+                raise ValueError("The NPZ must contain a psf array.")
+            return archive["psf"]
     return kernel
 
 
@@ -211,12 +237,23 @@ def synthesize(folder, frame_count, side, noise_variance, options=None):
         measurement += noise_std * np.random.default_rng(42).standard_normal(clean.shape, dtype=np.float32)
     if not np.isfinite(measurement).all():
         raise ValueError("The PSF produced a nonfinite measurement.")
-    operator = {}
-    if options.get("kind", "none") != "none":
-        keep = make_mask(clean.shape, options["kind"], options["percent"], options["changing"],
-                         options["box"], options["seed"])
+    mode = options.get("temporal_solver", "auto")
+    frame_percent = options.get("frame_percent", 0)
+    if mode in ("wan", "acceleration") and (volume.shape[:2] != (1, 1) or volume.shape[2] < 2
+            or noise_variance or frame_percent or options.get("kind", "none") != "none"):
+        raise ValueError("Choose an unmasked 1 × 1 × T shutter with zero noise, or select Automatic.")
+    operator = dict(temporal_solver=mode, cg_iterations=options.get("cg_iterations", 2000))
+    if options.get("kind", "none") != "none" or frame_percent:
+        keep = np.ones((*clean.shape[:2], 1), dtype=bool)
+        if options["kind"] != "none":
+            keep = make_mask(clean.shape, options["kind"], options["percent"], options["changing"],
+                             options["box"], options["seed"])
+        if frame_percent:
+            keep, removed = drop_frames(keep, clean.shape[-1], frame_percent, options["seed"])
+            options = dict(options, removed_frames=removed.tolist())
+            operator["removed_frames"] = removed
         measurement *= keep[:, :, None, :]
-        operator = dict(keep_mask=keep, mask_options=json.dumps(options))
+        operator.update(keep_mask=keep, mask_options=json.dumps(options))
     np.savez(folder / "input.npz", **operator, measurement=measurement, reference=clean, psf=kernel, fps=fps,
              noise_std=noise_std, noise_variance=noise_variance)
     write_preview(folder / "clean.mp4", clean, fps)
@@ -246,7 +283,9 @@ def run_job(job, settings):
                 log.write(line)
                 log.flush()
                 tail = (tail + [line.strip()])[-12:]
-                if line.strip() in {"Waiting for GPU worker", "Loading Wan on the GPU", "Reusing resident Wan"}:
+                if line.strip() in {"Solving temporal shutter", "Waiting for GPU worker", "Loading Wan on the GPU", "Reusing resident Wan"}:
+                    update(job, phase=line.strip())
+                if line.startswith("Final CG "):
                     update(job, phase=line.strip())
                 if match := STEP.search(line):
                     update(job, phase="Reconstructing", step=int(match[1]), rmse=float(match[3]))
@@ -308,7 +347,16 @@ def create_job():
             x0, y0, x1, y1 = box
             if not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
                 raise ValueError
-        options = dict(kind=kind, percent=percent, changing=request.form.get("changing") == "on",
+        mode = request.form.get("temporal_solver", "auto")
+        if mode not in {"auto", "acceleration", "wan", "standard"}:
+            return jsonify(error="Unknown temporal solver"), 400
+        frame_percent = float(request.form.get("frame_percent", 0))
+        if not 0 <= frame_percent < 100 or (frame_percent and values[0] < 2):
+            return jsonify(error="Frame removal needs at least two frames and a percentage below 100."), 400
+        iterations = int(request.form.get("cg_iterations", 2000))
+        if not 1 <= iterations <= 10000:
+            return jsonify(error="Choose 1 to 10000 final CG iterations."), 400
+        options = dict(cg_iterations=iterations, frame_percent=frame_percent, temporal_solver=mode, kind=kind, percent=percent, changing=request.form.get("changing") == "on",
                        box=box, seed=int.from_bytes(os.urandom(4), "big"), identity=request.form.get("identity") == "on")
     except (TypeError, ValueError):
         return jsonify(error="Check mask type, missing percentage and box coordinates."), 400

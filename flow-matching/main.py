@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from solver import VideoBlur, reconstruct, correct_output
+from solver import VideoBlur, reconstruct, correct_output, refine_measurement, temporal_inverse
 from wan import DEFAULT_MODEL, WanPrior
 
 HERE = Path(__file__).resolve().parent
@@ -32,6 +32,9 @@ def main(argv=None, get_prior=WanPrior):
     parser.add_argument("--guidance", type=float, default=2)
     parser.add_argument("--consistency-weight", type=float, default=0.01,
                         help="Final spatial/temporal smoothness weight (Wan anchor = 0.1 times weight, 0 disables refinement)")
+    parser.add_argument("--cg-iterations", type=int, help="Maximum final ridge iterations (default 2000)")
+    modes = ("auto", "acceleration", "wan", "standard")
+    parser.add_argument("--temporal-solver", choices=modes, help="Override the saved temporal solver selection")
     args = parser.parse_args(argv)
     if not math.isfinite(args.consistency_weight) or args.consistency_weight < 0:
         parser.error("Consistency weight must be finite and nonnegative")
@@ -43,6 +46,8 @@ def main(argv=None, get_prior=WanPrior):
     if device == "mps" and not torch.backends.mps.is_available():
         parser.error("A CUDA or Apple MPS GPU is required")
     print(f"Reconstructing on {device}", flush=True)
+    saved_mode = "auto"
+    saved_iterations = 2000
     keep = None
     mask_options = None
     noise_std = None
@@ -54,6 +59,10 @@ def main(argv=None, get_prior=WanPrior):
     else:
         with np.load(args.input, allow_pickle=False) as data:
             measurement = data["measurement"]
+            if "cg_iterations" in data:
+                saved_iterations = int(data["cg_iterations"])
+            if "temporal_solver" in data:
+                saved_mode = str(data["temporal_solver"])
             if "keep_mask" in data:
                 keep = data["keep_mask"]
                 mask_options = json.loads(str(data["mask_options"])) if "mask_options" in data else {}
@@ -82,18 +91,45 @@ def main(argv=None, get_prior=WanPrior):
         keep = torch.from_numpy(keep.transpose(2,0,1).copy()).to(device)
         y = y * keep
     blur = VideoBlur(torch.tensor(kernel.copy(), device=device, dtype=torch.float32), y.shape[-3:], keep)
-    started = time.perf_counter()
-    prior = get_prior(args.model, args.prompt, args.guidance)
-    if y.is_cuda:
-        torch.cuda.synchronize()
-    loaded = time.perf_counter()
-    x, history = reconstruct(prior, y, blur, steps=args.steps, corrections=args.corrections,
-                             step_size=args.step_size, seed=args.seed)
+    args.temporal_solver = args.temporal_solver or saved_mode
+    mode = args.temporal_solver
+    eligible = (keep is None and noise_std == 0 and kernel.shape[1:] == (1, 1)
+                and kernel.shape[0] > 1 and args.consistency_weight > 0)
+    if mode == "auto":
+        mode = "acceleration" if eligible else "standard"
+    if mode not in modes or (mode != "standard" and not eligible):
+        parser.error("Temporal inversion requires an unmasked, known-noiseless 1×1×T shutter and enabled correction.")
+    if args.cg_iterations is None:
+        args.cg_iterations = saved_iterations
+    if args.cg_iterations < 1:
+        parser.error("CG iteration limit must be positive")
+    correction_stats = {}
     observed = blur.observed_count(y)
-    sampler_rmse = ((blur(x) - y).square().sum() / observed).sqrt().item()
-    sampled = time.perf_counter()
-    del prior
-    x, correction = correct_output(x, y, blur, args.consistency_weight, noise_std)
+    history = []
+    sampler_rmse = None
+    rank = None
+    started = loaded = sampled = time.perf_counter()
+    if mode != "acceleration":
+        prior = get_prior(args.model, args.prompt, args.guidance)
+        if y.is_cuda:
+            torch.cuda.synchronize()
+        loaded = time.perf_counter()
+        x, history = reconstruct(prior, y, blur, steps=args.steps, corrections=args.corrections,
+                                 step_size=args.step_size, seed=args.seed)
+        sampler_rmse = ((blur(x) - y).square().sum() / observed).sqrt().item()
+        sampled = time.perf_counter()
+        del prior
+        if mode == "wan":
+            # The temporal projection already fits the observable components.
+            x = refine_measurement(x, y, blur, args.consistency_weight)
+        else:
+            x, correction = correct_output(x, y, blur, args.consistency_weight, noise_std,
+                                           args.cg_iterations, correction_stats)
+    if mode in ("wan", "acceleration"):
+        print("Solving temporal shutter", flush=True)
+        anchor = x if mode == "wan" else None
+        x, rank = temporal_inverse(y, blur.kernel, anchor)
+        correction = "temporal_" + mode
     result = x[0].permute(2, 3, 0, 1).contiguous().cpu().numpy()
     rmse = ((blur(x) - y).square().sum() / observed).sqrt().item()
     if not math.isfinite(rmse):
@@ -101,7 +137,9 @@ def main(argv=None, get_prior=WanPrior):
     timings = dict(model_load=loaded - started, sampling=sampled - loaded,
                    correction=time.perf_counter() - sampled)
     report = dict(vars(args), timings_seconds=timings, device=device, shape=list(result.shape), fps=fps,
-                  correction=correction, noise_std=noise_std, measurement_rmse=rmse, sampler_measurement_rmse=sampler_rmse, history=history)
+                  correction=correction, temporal_rank=rank, sampling_steps_run=len(history),
+                  noise_std=noise_std, measurement_rmse=rmse, sampler_measurement_rmse=sampler_rmse, history=history)
+    report["correction_stats"] = correction_stats
     if keep is not None:
         report.update(mask=mask_options, missing_percent=100 * (1 - observed / y.numel()),
                       forward_operator="mask_after_convolution")

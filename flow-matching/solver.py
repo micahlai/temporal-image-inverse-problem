@@ -2,7 +2,7 @@
 from contextlib import nullcontext
 import math
 
-import psutil
+from scipy.fft import next_fast_len
 import torch
 
 
@@ -19,7 +19,7 @@ class VideoBlur:
         n = 2 if kernel.shape[0] == 1 else 3
         self.axes = tuple(range(-n, 0))
         sizes = kernel.shape[-n:]
-        self.fft_shape = tuple(a + b - 1 for a, b in zip(shape[-n:], sizes))
+        self.fft_shape = tuple(next_fast_len(a + b - 1) for a, b in zip(shape[-n:], sizes))
         self.crop = tuple(slice(k // 2, k // 2 + a) for a, k in zip(shape[-n:], sizes))
         self.spectrum = torch.fft.rfftn(kernel, s=self.fft_shape, dim=self.axes)
 
@@ -30,6 +30,16 @@ class VideoBlur:
         full = torch.fft.irfftn(spectrum * self.spectrum, s=self.fft_shape, dim=self.axes)
         cropped = full[(..., *self.crop)]
         return cropped if self.keep is None else cropped * self.keep
+
+    def adjoint(self, residual):
+        # Undo masking and cropping before applying the conjugate spectrum.
+        if self.keep is not None:
+            residual = residual * self.keep
+        padded = residual.new_zeros((*residual.shape[:-len(self.axes)], *self.fft_shape))
+        padded[(..., *self.crop)] = residual
+        spectrum = torch.fft.rfftn(padded, dim=self.axes)
+        full = torch.fft.irfftn(spectrum * self.spectrum.conj(), s=self.fft_shape, dim=self.axes)
+        return full[..., :self.shape[0], :self.shape[1], :self.shape[2]]
 
     def observed_count(self, video):
         if self.keep is None:
@@ -94,11 +104,6 @@ def refine_measurement(prediction, measurement, blur, weight, max_steps=40):
     if not math.isfinite(weight) or weight < 0:
         raise ValueError("Consistency weight must be finite and nonnegative")
 
-    def adjoint(residual):
-        with torch.enable_grad():
-            probe = torch.zeros_like(prediction, requires_grad=True)
-            return torch.autograd.grad(blur(probe), probe, residual)[0]
-
     def laplacian(video):
         # Neumann boundaries on all three axes. A small identity term keeps
         # low-frequency content tied to the Wan sample in unobserved regions.
@@ -110,7 +115,7 @@ def refine_measurement(prediction, measurement, blur, weight, max_steps=40):
             result.narrow(axis, 1, length).add_(diff)
         return result
 
-    residual = adjoint(measurement - blur(prediction)) - weight * laplacian(prediction)
+    residual = blur.adjoint(measurement - blur(prediction)) - weight * laplacian(prediction)
     direction = residual
     energy = residual.square().sum()
     threshold = energy * 1e-10
@@ -118,7 +123,7 @@ def refine_measurement(prediction, measurement, blur, weight, max_steps=40):
     for _ in range(max_steps):
         if energy <= threshold:
             break
-        normal = adjoint(blur(direction)) + weight * (laplacian(direction) + 0.1 * direction)
+        normal = blur.adjoint(blur(direction)) + weight * (laplacian(direction) + 0.1 * direction)
         alpha = energy / (direction * normal).sum()
         delta = delta + alpha * direction
         residual = residual - alpha * normal
@@ -128,89 +133,82 @@ def refine_measurement(prediction, measurement, blur, weight, max_steps=40):
     return (prediction + delta).clamp(0, 1)
 
 
-def iterative_noiseless_ridge(prediction, measurement, blur, weight, max_steps=2000):
-    """Solve the same weak-ridge normal equations without a dense matrix."""
+def temporal_inverse(measurement, kernel, anchor=None):
+    """Resolve the temporal null space using an anchor or minimum second differences."""
+    device = measurement.device if measurement.is_cuda else torch.device("cpu")
+    taps = kernel[:, 0, 0].to(device, torch.float64)
+    frames = measurement.shape[2]
+    times = torch.arange(frames, device=device)
+    indices = times[:, None] - times[None, :] + taps.numel() // 2
+    valid = (indices >= 0) & (indices < taps.numel())
+    matrix = taps[indices.clamp(0, taps.numel() - 1)] * valid
+    u, singular, vh = torch.linalg.svd(matrix)
+    rank = int((singular > singular[0] * frames * torch.finfo(matrix.dtype).eps).sum())
+    if rank == 0:
+        raise ValueError("Temporal kernel has no support on this clip")
+    # Each row is a single pixel/channel history. Factor the shutter only once.
+    traces = measurement.movedim(2, -1).reshape(-1, frames).to(matrix)
+    solution = ((traces @ u[:, :rank]) / singular[:rank]) @ vh[:rank]
+    null = vh[rank:].T
+    if rank < frames:
+        if anchor is not None:
+            prior = anchor.movedim(2, -1).reshape(-1, frames).to(matrix)
+            coefficients = (prior - solution) @ null
+        elif frames >= 3:
+            curvature = null.diff(n=2, dim=0)
+            # Absolute tolerance suppresses roundoff when a null vector is affine.
+            inverse = torch.linalg.pinv(curvature, atol=1e-12)
+            coefficients = -solution.diff(n=2, dim=1) @ inverse.T
+        else:
+            coefficients = solution.new_zeros((len(solution), frames - rank))
+        solution += coefficients @ null.T
+    video = solution.reshape(measurement.movedim(2, -1).shape).movedim(-1, 2)
+    return video.clamp(0, 1).to(measurement), rank
+
+
+def correct_output(prediction, measurement, blur, weight, noise_std=None, max_steps=2000, stats=None):
+    """Fit observed data with a noise-scaled ridge around the Wan-guided estimate."""
+    if weight == 0:
+        return prediction, "disabled"
+    if max_steps < 1:
+        raise ValueError("The final CG iteration limit must be positive")
+    if noise_std is not None and (not math.isfinite(noise_std) or noise_std < 0):
+        raise ValueError("Noise standard deviation must be finite and nonnegative")
+
+    # Interpolate missing regions before tightening the fit. This also preserves
+    # the previous conservative correction for captures with unknown noise.
+    initial = refine_measurement(prediction, measurement, blur, weight)
+    if noise_std is None:
+        return initial, "regularized_cg"
+
     device = prediction.device if prediction.is_cuda else torch.device("cpu")
-    prior = prediction.to(device, torch.float64)
     keep = None if blur.keep is None else blur.keep.to(device)
     op = VideoBlur(blur.kernel.to(device, torch.float64), blur.shape, keep)
-    ridge = weight * 1e-9 * op.kernel.abs().sum().square()
-    if ridge == 0:
-        return prediction
-    # The gradient of the linear observation map gives the cropped adjoint.
-    with torch.enable_grad():
-        probe = torch.zeros_like(prior, requires_grad=True)
-        projected = op(probe)
-
-    def adjoint(value):
-        return torch.autograd.grad(projected, probe, value, retain_graph=True)[0]
-
-    residual = adjoint(measurement.to(prior) - op(prior))
-    direction = residual
+    gain = op.kernel.abs().sum().item()
+    if gain == 0:
+        return prediction, "zero_operator"
+    # For a Gaussian anchor, ridge = measurement variance / prior variance.
+    # Use a nominal 0.2 intensity uncertainty at the default weight and a
+    # gain-scaled floor for finite-precision synthetic measurements.
+    ridge = weight * 1e-9 * gain**2 + (weight / 0.01) * (noise_std / 0.2)**2
+    estimate = initial.to(device, torch.float64).clone()
+    residual = op.adjoint(measurement.to(estimate) - op(estimate))
+    direction = residual.clone()
     energy = residual.square().sum()
     tolerance = energy * 1e-16
-    estimate = prior.clone()
-    for _ in range(max_steps):
-        if energy <= tolerance:
-            break
-        normal = adjoint(op(direction)) + ridge * direction
-        alpha = energy / (normal * direction).sum()
-        estimate = estimate + alpha * direction
-        residual = residual - alpha * normal
+    iterations = 0
+    while iterations < max_steps and energy > tolerance:
+        projected = op(direction)
+        normal = op.adjoint(projected) + ridge * direction
+        alpha = energy / (projected.square().sum() + ridge * direction.square().sum())
+        estimate.add_(alpha * direction)
+        residual.sub_(alpha * normal)
         next_energy = residual.square().sum()
         direction = residual + (next_energy / energy) * direction
         energy = next_energy
-    return estimate.clamp(0, 1).to(prediction)
-
-
-def correct_output(prediction, measurement, blur, weight, noise_std=None):
-    """Fit noiseless observations tightly and regularize uncertain measurements."""
-    _, height, width = blur.shape
-    pixels = height * width
-    if blur.keep is not None and weight > 0 and noise_std == 0:
-        # The masked system has unconstrained directions. Start from the Wan-guided
-        # interpolation so holes retain that estimate while CG fits observed data.
-        initial = refine_measurement(prediction, measurement, blur, weight)
-        result = iterative_noiseless_ridge(initial, measurement, blur, weight, max_steps=500)
-        return result, "noiseless_masked_ridge_cg"
-    if weight == 0 or noise_std != 0 or blur.kernel.shape[0] != 1:
-        return refine_measurement(prediction, measurement, blur, weight), (
-            "regularized_cg" if weight else "disabled")
-
-    # All channels and frames share the same matrix. Build in row blocks to
-    # avoid allocating full index grids; MPS needs CPU for float64 algebra.
-    device = measurement.device if measurement.is_cuda else torch.device("cpu")
-    required_bytes = 5 * pixels**2 * 8 + 8 * prediction.numel() * 8
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
-        if torch.cuda.mem_get_info(device)[0] < required_bytes:
-            device = torch.device("cpu")
-    if device.type == "cpu" and required_bytes > 0.8 * psutil.virtual_memory().available:
-        return iterative_noiseless_ridge(prediction, measurement, blur, weight), "noiseless_spatial_ridge_cg"
-    kernel = blur.kernel[0].to(device, torch.float64)
-    kh, kw = kernel.shape
-    indices = torch.arange(pixels, device=device)
-    rows, cols = indices // width, indices % width
-    matrix = kernel.new_empty(pixels, pixels)
-    for start in range(0, pixels, 128):
-        block = slice(start, start + 128)
-        ky = rows[block, None] - rows + kh // 2
-        kx = cols[block, None] - cols + kw // 2
-        valid = (ky >= 0) & (ky < kh) & (kx >= 0) & (kx < kw)
-        matrix[block] = kernel[ky.clamp(0, kh - 1), kx.clamp(0, kw - 1)] * valid
-
-    prior = prediction.to(device, torch.float64).reshape(-1, pixels).T.contiguous()
-    target = measurement.to(device, torch.float64).reshape(-1, pixels).T
-    # Penalize only the deviation from Wan, very weakly at the precision
-    # floor of a float32 synthetic measurement. Preserve PSF gain scaling.
-    ridge = weight * 1e-9 * kernel.abs().sum().square()
-    if ridge == 0:
-        return prediction, "zero_operator"
-    normal = matrix.T @ matrix
-    normal.diagonal().add_(ridge)
-    rhs = matrix.T @ (target - matrix @ prior)
-    del matrix
-    factor = torch.linalg.cholesky(normal)
-    delta = torch.cholesky_solve(rhs, factor)
-    result = (prior + delta).T.reshape_as(prediction).clamp(0, 1)
-    return result.to(prediction), "noiseless_spatial_ridge"
+        iterations += 1
+        if iterations == 1 or iterations % 100 == 0:
+            print(f"Final CG {iterations}/{max_steps}", flush=True)
+    if stats is not None:
+        stats.update(cg_iterations=iterations, ridge=ridge)
+    return estimate.clamp(0, 1).to(prediction), "ridge_cg"

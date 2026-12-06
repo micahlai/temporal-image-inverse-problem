@@ -51,10 +51,14 @@ async function poll(job) {
     const state = await response.json();
     get('phase').textContent = state.phase;
     get('counter').textContent = state.step ? state.step + ' / ' + state.steps + ' steps' : '';
+    const cg = state.phase.match(/^Final CG (\d+)\/(\d+)$/);
+    if (cg) get('counter').textContent = 'Pixel-space correction';
     if (state.phase === 'Reconstructing' && state.rmse !== null) {
       get('counter').textContent += ' · RMSE ' + state.rmse.toFixed(4);
     }
-    if (state.step || state.state !== 'running') progress.value = state.step / state.steps * 100;
+    if (cg) progress.value = Number(cg[1]) / Number(cg[2]) * 100;
+    else if (state.state === 'done') progress.value = 100;
+    else if (state.step || state.state !== 'running') progress.value = state.step / state.steps * 100;
     else progress.removeAttribute('value');
     if (state.phase !== 'Preparing synthetic measurement' && state.state !== 'error') {
       for (const name of previews.slice(0, 2)) showVideo(name, job);
@@ -74,8 +78,24 @@ async function poll(job) {
     }
     get('operator-link').href = '/runs/' + job + '/input.npz';
     const metrics = state.metrics;
+    const temporal = metrics.temporal_rank != null;
+    const stats = metrics.correction_stats;
+    get('solver-summary').hidden = !temporal && !stats?.cg_iterations;
+    if (stats?.cg_iterations) get('solver-summary').textContent =
+      'Final correction · ' + stats.cg_iterations + ' CG iterations · ridge ' + stats.ridge.toExponential(2);
+    if (temporal) {
+      const method = metrics.correction === 'temporal_wan' ? 'Wan-guided inverse' : 'Minimum acceleration';
+      get('solver-summary').textContent = method + ' · shutter rank ' + metrics.temporal_rank + '/' + metrics.shape[3];
+      if (metrics.sampling_steps_run === 0) get('counter').textContent = 'Direct temporal solve';
+    }
     get('mask-summary').hidden = !metrics.mask;
-    if (metrics.mask) get('mask-summary').textContent = metrics.mask.kind + ' mask · ' + metrics.missing_percent.toFixed(2) + '% missing';
+    if (metrics.mask) {
+      const parts = [];
+      if (metrics.mask.kind !== 'none') parts.push(metrics.mask.kind + ' mask');
+      if (metrics.mask.removed_frames) parts.push(metrics.mask.removed_frames.length + ' of ' + metrics.shape[3] + ' frames removed');
+      parts.push(metrics.missing_percent.toFixed(2) + '% of samples missing');
+      get('mask-summary').textContent = parts.join(' · ');
+    }
     get('downloads').hidden = false;
   } catch {
     get('phase').textContent = 'Reconnecting to local server';
@@ -106,6 +126,7 @@ get('experiment').addEventListener('submit', async event => {
     for (const id of ['input-psnr', 'output-psnr', 'rmse']) get(id).textContent = '—';
     get('downloads').hidden = true;
     get('mask-summary').hidden = true;
+    get('solver-summary').hidden = true;
     get('counter').textContent = '';
     sessionStorage.setItem('flowJob', data.id);
     history.replaceState(null, '', '?job=' + data.id);
@@ -134,7 +155,7 @@ async function refreshActiveJobs() {
       const link = document.createElement('a');
       link.href = '?job=' + job.id;
       link.textContent = 'Job ' + job.id.slice(0, 8);
-      row.append(link, ' · ' + job.phase + (job.steps ? ' · ' + job.step + '/' + job.steps + ' steps' : ''));
+      row.append(link, ' · ' + job.phase + (job.steps && (job.state === 'running' || job.step) ? ' · ' + job.step + '/' + job.steps + ' steps' : ''));
       return row;
     };
     const rows = jobs.filter(job => job.state === "running").map(jobRow);

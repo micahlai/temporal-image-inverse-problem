@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3D PSF generator</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/psf.css">
+<script defer src="/static/psf.js"></script>
+</head><body>
+<header><div><h1>3D PSF generator</h1><p>Design a shutter kernel across space and time.</p></div><a href="/">Reconstruction</a></header>
+<main>
+<section><h2>Kernel geometry</h2>
+<form action="/api/psf.npz">
+<fieldset><legend>Preset</legend>
+<label><input type="radio" name="shape" value="box" checked>Box</label>
+<label><input type="radio" name="shape" value="cylinder">Cylinder</label>
+<label><input type="radio" name="shape" value="sphere">Sphere</label></fieldset>
+<div id="dimensions"></div>
+<label>Center frame<input id="center" name="center" type="number" min="-128" max="127" value="0" required></label>
+<small>Negative lags use future frames. Positive lags use past frames. Set time width and center to 0 for spatial blur only.</small>
+<p id="timing" role="status"></p>
+<p id="description"></p>
+<button type="submit">Save NPZ</button>
+<small>Weights sum to 1. Zero padding preserves the signed offset. The file stores <code>psf</code> in width × height × time order.</small>
+</form></section>
+<section><div class="heading"><h2 id="size"></h2><button id="reset">Reset view</button></div>
+<canvas id="volume" tabindex="0" aria-label="3D kernel. Drag or use the arrow keys to rotate."></canvas>
+<small>Drag or use arrow keys to rotate. The preview shows the continuous shape.</small>
+<div class="slice"><div><h2>Time slice</h2><label for="slice" id="position"></label><input type="range" id="slice" min="0" value="4"><small>Filled pixels show the exported kernel support at this frame.</small></div><canvas id="pixels" aria-label="Discrete spatial slice"></canvas></div>
+</section></main></body></html>

@@ -52,3 +52,15 @@ def make_mask(shape, kind, percent, changing, box, seed):
             "This mask size leaves no missing or no observed pixels. Adjust the percentage."
         )
     return keep
+
+
+def drop_frames(keep, frames, percent, seed):
+    """Keep timeline indices intact so the convolution still spans missing frames."""
+    if frames < 2:
+        raise ValueError("Random frame removal requires at least two input frames.")
+    count = min(frames - 1, max(1, round(frames * percent / 100)))
+    rng = np.random.default_rng([seed, 1])
+    removed = np.sort(rng.choice(frames, count, replace=False))
+    combined = np.broadcast_to(keep, (*keep.shape[:2], frames)).copy()
+    combined[:, :, removed] = False
+    return combined, removed

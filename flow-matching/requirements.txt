@@ -7,4 +7,3 @@ sentencepiece
 numpy
 imageio[ffmpeg]
 scipy
-psutil
