@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FlowDPS · Image reconstruction</title><link rel="stylesheet" href="/static/app.css"><script defer src="/static/app.js"></script></head>
+<body><header><span class="mark" aria-hidden="true">▦</span> FlowDPS <span class="head-sub">Imaging lab</span></header>
+<main><h1>Image reconstruction</h1>
+<div class="layout"><section class="viewer" aria-label="Image viewer">
+<div class="comparison">
+{% for key, title in [('reference','Reference'), ('measurement','Measurement'), ('reconstruction','Reconstruction')] %}
+<figure><figcaption>{{ title }}</figcaption><div class="frame"><img id="{{ key }}" alt="{{ title }} image" hidden><span id="{{ key }}-empty">{{ 'Run to reconstruct' if key == 'reconstruction' else 'Loading…' }}</span></div></figure>
+{% endfor %}
+</div>
+<div id="results" hidden><dl><div><dt>Measurement RMSE</dt><dd id="rmse"></dd></div><div><dt>Reference PSNR</dt><dd id="psnr"></dd></div></dl><a id="download" download="reconstruction.png">Download reconstruction</a></div>
+</section><form id="settings"><h2>Experiment</h2>
+<label for="image">Source image</label><input type="file" id="image" name="image" accept="image/png,image/jpeg,image/webp"><small>Uses the Bloom sample until you choose a file. Uploads are center-cropped to 768 × 768.</small>
+<label for="task">Forward operator</label><select id="task" name="task"><option value="inpainting">Random-pixel inpainting</option><option value="center-box">Centered box inpainting</option><option value="pooling">12 × 12 block averaging</option></select>
+<div id="mask-controls"><label for="missing">Pixels hidden <output for="missing" id="percent">50%</output></label><input id="missing" name="missing_percent" type="range" min="0" max="100" value="50"></div>
+<label for="prior">Image prior</label><select name="prior" id="prior"><option value="smooth">Smooth Gaussian · offline</option><option value="sd3">Stable Diffusion 3 Medium</option></select><small id="detail">Bicubic decoding with an analytic Gaussian flow.</small>
+<div class="pair"><div><label for="steps">Sampling steps</label><input id="steps" name="steps" type="number" min="1" max="100" value="28" required></div><div><label for="seed">Random seed</label><input id="seed" name="seed" type="number" min="0" max="4294967295" value="42" required></div></div>
+<p class="operator" id="observation-info">Hidden pixels appear gray. Observation noise σ = 0.03.</p>
+<button class="run" type="submit">Run reconstruction</button><p id="status" role="status"></p>
+</form></div></main></body></html>

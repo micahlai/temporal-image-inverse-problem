@@ -1,12 +1,13 @@
 """Latent FlowDPS. Only the inner loop needs a gradient graph."""
 
+import math
+
 import torch
 
 
 def endpoints(z, velocity, sigma):
     """Return the estimated clean and noise endpoints, in that order."""
-    # Exercise 2: noise - clean = velocity and (1-sigma)*clean + sigma*noise = z.
-    raise NotImplementedError("Exercise 2: implement endpoints")
+    return z - sigma * velocity, z + (1 - sigma) * velocity
 
 
 @torch.enable_grad()
@@ -15,17 +16,20 @@ def fit_measurement(clean, y, operator, decode, steps=3, step_size=15.0):
     u = clean.detach().clone()
     norms = []
     for _ in range(steps):
-        # Exercise 3: make u a gradient leaf, decode it, and form the residual.
-        # Append its flattened L2 norm as a Python float. Use torch.autograd.grad
-        # to update u by gradient descent, then detach before the next iteration.
-        raise NotImplementedError("Exercise 3: implement one measurement update")
+        u.requires_grad_(True)
+        residual = operator(decode(u)) - y
+        loss = torch.linalg.vector_norm(residual)
+        norms.append(loss.item())
+        gradient, = torch.autograd.grad(loss, u)
+        u = (u - step_size * gradient).detach()
     return u, norms
 
 
 def advance(clean, refined, noise, fresh_noise, sigma, next_sigma):
     """Blend the clean estimates, refresh noise, and move to next_sigma."""
-    # Exercise 4: see README section 3, steps 3–5. Keep sigma and next_sigma distinct.
-    raise NotImplementedError("Exercise 4: implement advance")
+    guided = (1 - sigma) * clean + sigma * refined
+    refreshed = math.sqrt(next_sigma) * noise + math.sqrt(1 - next_sigma) * fresh_noise
+    return (1 - next_sigma) * guided + next_sigma * refreshed
 
 
 @torch.no_grad()

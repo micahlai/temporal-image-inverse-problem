@@ -6,3 +6,4 @@ transformers==4.57.6
 accelerate
 sentencepiece
 protobuf
+Flask>=3,<4

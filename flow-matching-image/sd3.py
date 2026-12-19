@@ -1,4 +1,4 @@
-"""Frozen SD3 Medium adapter. The prompt is encoded once per experiment."""
+"""Frozen SD3 Medium adapter. Cache the empty-text embedding once per experiment."""
 
 import torch
 from diffusers import FlowMatchEulerDiscreteScheduler, StableDiffusion3Pipeline
@@ -6,7 +6,7 @@ from diffusers import FlowMatchEulerDiscreteScheduler, StableDiffusion3Pipeline
 
 class SD3:
     @torch.no_grad()
-    def __init__(self, checkpoint, prompt, device):
+    def __init__(self, checkpoint, device):
         dtype = torch.float32 if device == "cpu" else torch.float16
         pipe = StableDiffusion3Pipeline.from_pretrained(checkpoint, torch_dtype=dtype)
         pipe.to(device)
@@ -14,11 +14,10 @@ class SD3:
             if isinstance(module, torch.nn.Module):
                 module.eval().requires_grad_(False)
 
-        pos, neg, pooled_pos, pooled_neg = pipe.encode_prompt(
-            prompt=prompt, prompt_2=None, prompt_3=None, negative_prompt="", device=device
+        self.tokens, _, self.pooled, _ = pipe.encode_prompt(
+            prompt="", prompt_2=None, prompt_3=None,
+            do_classifier_free_guidance=False, device=device,
         )
-        self.tokens = torch.cat((neg, pos))
-        self.pooled = torch.cat((pooled_neg, pooled_pos))
         self.transformer = pipe.transformer
         self.vae = pipe.vae
         self.scale = pipe.vae_scale_factor
@@ -36,13 +35,11 @@ class SD3:
 
     @torch.no_grad()
     def velocity(self, z, timestep):
-        batch = torch.cat((z, z)).to(self.transformer.dtype)
-        output = self.transformer(
-            hidden_states=batch, timestep=timestep.to(z.device).expand(2),
+        return self.transformer(
+            hidden_states=z.to(self.transformer.dtype),
+            timestep=timestep.to(z.device).expand(z.shape[0]),
             encoder_hidden_states=self.tokens, pooled_projections=self.pooled,
         ).sample.float()
-        empty, positive = output.chunk(2)
-        return empty + 2.0 * (positive - empty)
 
     def decode(self, z):
         config = self.vae.config
